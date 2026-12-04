@@ -4,13 +4,13 @@ import json
 import re
 import ssl
 import sys
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from itertools import combinations
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
-from openai import OpenAI
 import httpx
 
 import pandas as pd
@@ -255,6 +255,10 @@ def call_llm(
     # Use the resolved CA bundle for every LLM request. A separate connection
     # timeout fails unavailable endpoints quickly, while the 10-minute default
     # allows the model sufficient time to generate a full catalog response.
+    try:
+        from openai import OpenAI
+    except ImportError as exc:
+        raise RuntimeError("Install requirements.txt to enable live LLM calls (missing openai SDK)") from exc
     timeout = httpx.Timeout(600.0, connect=30.0)
     with httpx.Client(verify=verify, timeout=timeout, trust_env=False) as http_client:
         client = OpenAI(
@@ -273,10 +277,9 @@ def call_llm(
     if not resp.choices or not resp.choices[0].message or not resp.choices[0].message.content:
         raise RuntimeError("No choices returned from LLM")
     response = resp.choices[0].message.content.strip()
-    print(response)
     return response
 
-def merge_excel(out: str):
+def merge_excel(out: str, require_coverage_audits: bool = False):
     """Merge only per-technique workbooks, excluding lock files and this output."""
     current_directory = Path(".")
     output_path = Path(out).resolve()
@@ -289,6 +292,14 @@ def merge_excel(out: str):
     )
     if not all_files:
         raise ValueError("No per-technique T-code workbooks available to merge.")
+    if require_coverage_audits:
+        for workbook in all_files:
+            report = workbook.with_suffix(".source_coverage.json")
+            if not report.is_file():
+                raise ValueError(f"Required source-coverage audit missing: {report}")
+            audit = json.loads(report.read_text(encoding="utf-8"))
+            if audit.get("status") != "verified":
+                raise ValueError(f"Coverage audit is not verified: {report}")
     
     df_list = []
     invalid_workbooks: list[str] = []
@@ -312,172 +323,457 @@ def merge_excel(out: str):
     combined_results.to_excel(out, index=False)
     print(f"Wrote {out}")
     
-def main():
-    project_dir = Path(__file__).resolve().parent
-    ap = argparse.ArgumentParser(description="Analyze ATT&CK techniques using LLM and output to Excel.")
-    ap.add_argument("techniques", nargs="+", help="ATT&CK technique IDs (e.g., T1059 T1003.001) or ALL for all jsonl files to be used as Technique IDs")
-    ap.add_argument("--base-url", default=None, help="Override LLM_BASE_URL from the required .env file")
-    ap.add_argument(
-        "--model",
-        default=None,
-        help=f"LLM model name (default: LLM_MODEL in .env, then {DEFAULT_MODEL})",
-    )
-    ap.add_argument("--out", default="attack-analysis.xlsx", help="Output Excel file path")
-    ap.add_argument("--ca-bundle", default=None, help="Override LLM_CA_BUNDLE from .env with a PEM CA bundle path")
-    ap.add_argument("--debug", action="store_true", help="Enable debug logging to stderr")
-    ap.add_argument("--write-by-technique", type=parse_bool, default=True, metavar="{True,False}", help="Write a workbook for each technique (case-insensitive; default: True)")
-    ap.add_argument("--combined-output", type=parse_bool, default=False, metavar="{True,False}", help="Merge existing per-technique workbooks (case-insensitive; default: False)")
 
-    args = ap.parse_args()
+# Two-pass, evidence-grounded catalog generation. All source command text is
+# analyzed as data; this program never executes test commands or payloads.
 
+SOURCE_PREFIXES = ("procedure_examples", "atomic_tests")
+COVERAGE_DISPOSITIONS = {
+    "retained", "equivalent_variant", "conditional_variant", "out_of_scope", "unresolved"
+}
+
+
+def load_input_records(jsonl_path: Path) -> list[dict]:
+    """Load legacy flattened or newer nested technique JSONL, without dropping fields."""
+    if not jsonl_path.is_file():
+        raise FileNotFoundError(f"Missing {jsonl_path}; run attack_techniques_export.py first")
+    records = []
+    for line_no, line in enumerate(jsonl_path.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Malformed JSONL record {jsonl_path}:{line_no}: {exc}") from exc
+        if not isinstance(record, dict):
+            raise ValueError(f"{jsonl_path}:{line_no} is not a JSON object")
+        tid = str(record.get("technique_id", "")).strip().upper()
+        if not re.fullmatch(r"T\d{4}(?:\.\d{3})?", tid):
+            raise ValueError(f"Invalid technique_id at {jsonl_path}:{line_no}: {tid}")
+        record["technique_id"] = tid
+        records.append(record)
+    if not records:
+        raise ValueError(f"No technique records in {jsonl_path}")
+    tids = [r["technique_id"] for r in records]
+    if len(set(tids)) != len(tids):
+        raise ValueError(f"Duplicate technique records in {jsonl_path}")
+    return records
+
+
+def _source_items(record: dict, field: str) -> list[dict]:
+    """Read source lists from either flattened keys or nested arrays."""
+    if isinstance(record.get(field), list):
+        return record[field]
+    result: dict[int, dict] = defaultdict(dict)
+    pattern = re.compile(rf"^{re.escape(field)}\.(\d+)\.(.+)$")
+    for key, value in record.items():
+        match = pattern.match(key)
+        if match:
+            result[int(match.group(1))][match.group(2)] = value
+    return [result[idx] for idx in sorted(result)]
+
+
+def source_inventory(record: dict) -> list[dict]:
+    """Deterministic inventory; every input source must have a disposition."""
+    tid = record["technique_id"]
+    inventory = []
+    if record.get("description"):
+        inventory.append({
+            "source_id": f"{tid}:description", "source_type": "technique_description",
+            "label": f"{tid} ATT&CK technique description", "description": record["description"],
+            "source_url": f"https://attack.mitre.org/techniques/{tid.replace('.', '/')}/",
+        })
+    for idx, item in enumerate(_source_items(record, "procedure_examples"), 1):
+        token = item.get("relationship_stix_id") or str(idx)
+        inventory.append({
+            **item, "source_id": f"{tid}:procedure:{token}",
+            "source_type": "attack_procedure"
+        })
+    for idx, item in enumerate(_source_items(record, "atomic_tests"), 1):
+        token = item.get("external_id") or item.get("atomic_test_number") or idx
+        inventory.append({
+            **item, "source_id": f"{tid}:atomic:{token}",
+            "source_type": "atomic_test"
+        })
+    source_ids = [item["source_id"] for item in inventory]
+    if len(source_ids) != len(set(source_ids)):
+        raise ValueError(f"Duplicate source IDs in {tid}; verify the exporter output")
+    if not inventory:
+        raise ValueError(f"No source descriptions/procedures/tests found for {tid}")
+    atomic_status = record.get("atomic_source") or record.get("atomic_source.status")
+    if isinstance(atomic_status, dict):
+        atomic_status = atomic_status.get("status")
+    if atomic_status == "fetch_error":
+        raise ValueError(f"Atomic source fetch failed for {tid}; cannot claim complete source coverage")
+    return inventory
+
+
+def parse_llm_json(response: str) -> dict:
+    """JSON only; don't silently recover partial/truncated model output."""
+    stripped = response.strip()
+    if stripped.startswith("```json") and stripped.endswith("```"):
+        stripped = stripped[7:-3].strip()
+    elif stripped.startswith("```") and stripped.endswith("```"):
+        stripped = stripped[3:-3].strip()
     try:
-        with (project_dir / ".env").open(encoding="utf-8") as env_file:
-            config = dotenv_values(stream=env_file, interpolate=False)
-    except FileNotFoundError:
-        ap.error("Missing .env beside analyze_techniques_llm.py; copy .env-sample to .env and configure your service")
-    except (OSError, UnicodeError):
-        ap.error("Cannot read .env; check its permissions and UTF-8 encoding")
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"LLM did not return complete valid JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("LLM response must be a JSON object")
+    return parsed
 
-    if args.base_url is None:
-        args.base_url = config.get("LLM_BASE_URL") or ""
-    if args.model is None:
-        args.model = (config.get("LLM_MODEL") or "").strip() or DEFAULT_MODEL
-    args.base_url = args.base_url.strip()
-    try:
-        parsed_url = urlsplit(args.base_url)
-        valid_url = (
-            parsed_url.scheme in ("http", "https")
-            and bool(parsed_url.hostname)
-            and not any(char.isspace() for char in args.base_url)
-            and parsed_url.username is None
-            and parsed_url.password is None
-            and not parsed_url.query
-            and not parsed_url.fragment
+
+def validate_source_coverage(discovery: dict, inventory: list[dict], tid: str,
+                             allow_unresolved: bool = False) -> dict:
+    """Validate actual source IDs, candidate references and dispositions, not counts alone."""
+    errors = []
+    if discovery.get("technique_id") != tid:
+        errors.append("Discovery technique_id does not match input")
+    expected = {item["source_id"] for item in inventory}
+    candidates = discovery.get("candidate_implementations")
+    if not isinstance(candidates, list) or not candidates:
+        errors.append("No candidate_implementations")
+        candidates = []
+    candidate_ids = [str(c.get("candidate_id", "")) for c in candidates if isinstance(c, dict)]
+    if any(not cid for cid in candidate_ids) or len(candidate_ids) != len(candidates):
+        errors.append("Every candidate must have a nonempty candidate_id")
+    if len(set(candidate_ids)) != len(candidate_ids):
+        errors.append("Duplicate candidate IDs")
+    candidate_set = set(candidate_ids)
+    matrix = discovery.get("source_coverage_matrix")
+    if not isinstance(matrix, list):
+        errors.append("source_coverage_matrix must be a list")
+        matrix = []
+    given = [entry.get("source_id") for entry in matrix if isinstance(entry, dict)]
+    if len(given) != len(matrix):
+        errors.append("Malformed source coverage entries")
+    if len(set(given)) != len(given):
+        errors.append("Duplicate source coverage entries")
+    missing = sorted(expected - set(given))
+    unknown = sorted(set(given) - expected)
+    if missing:
+        errors.append(f"Uncovered sources: {missing}")
+    if unknown:
+        errors.append(f"Unknown source IDs: {unknown}")
+    unresolved = []
+    referenced_candidates = set()
+    mapped_sources: dict[str, set[str]] = defaultdict(set)
+    for entry in matrix:
+        if not isinstance(entry, dict):
+            continue
+        sid = entry.get("source_id")
+        status = entry.get("disposition")
+        links = entry.get("candidate_ids", [])
+        if status not in COVERAGE_DISPOSITIONS:
+            errors.append(f"Invalid source disposition for {sid}: {status}")
+        if not isinstance(links, list):
+            errors.append(f"candidate_ids must be a list for {sid}")
+            links = []
+        if status in {"retained", "equivalent_variant", "conditional_variant"} and not links:
+            errors.append(f"Missing candidate links for {sid}")
+        if status in {"retained", "equivalent_variant", "conditional_variant"} and not str(entry.get("mechanism_summary", "")).strip():
+            errors.append(f"Missing per-source mechanism_summary for {sid}")
+        if status == "out_of_scope" and links:
+            errors.append(f"Out-of-scope source {sid} must not map to a retained candidate")
+        if not str(entry.get("rationale", "")).strip():
+            errors.append(f"Missing classification rationale for {sid}")
+        for cid in links:
+            if cid not in candidate_set:
+                errors.append(f"Unknown candidate {cid} for {sid}")
+            else:
+                referenced_candidates.add(cid)
+                mapped_sources[cid].add(sid)
+        if status == "unresolved":
+            unresolved.append(sid)
+    for candidate in candidates:
+        if not isinstance(candidate, dict):
+            continue
+        cid = candidate.get("candidate_id")
+        supporting = candidate.get("source_ids", [])
+        if not isinstance(supporting, list) or not supporting:
+            errors.append(f"Candidate {cid} lacks supporting source_ids")
+        else:
+            for sid in supporting:
+                if sid not in expected:
+                    errors.append(f"Candidate {cid} references unknown source {sid}")
+        if cid not in referenced_candidates:
+            errors.append(f"Candidate {cid} not represented in source_coverage_matrix")
+        if isinstance(supporting, list) and set(supporting) != mapped_sources.get(cid, set()):
+            errors.append(f"Candidate {cid} source_ids do not match source_coverage_matrix memberships")
+        if not str(candidate.get("execution_mechanism", "")).strip():
+            errors.append(f"Candidate {cid} missing execution_mechanism")
+    if unresolved and not allow_unresolved:
+        errors.append(f"Unresolved sources require review (or --allow-unresolved): {unresolved}")
+    return {
+        "technique_id": tid, "status": "verified" if not errors else "failed",
+        "total_sources": len(expected), "covered_sources": len(expected - set(missing)),
+        "candidate_count": len(candidate_set), "unresolved_source_ids": unresolved,
+        "errors": errors,
+    }
+
+
+def validate_final_catalog(catalog: dict, discovery: dict, tid: str, stix_id: str) -> list[str]:
+    """Verify every candidate is retained or merged, and rows preserve 9-column semantics."""
+    errors = []
+    if catalog.get("technique_id") != tid:
+        errors.append("Catalog technique_id does not match input")
+    mappings = catalog.get("implementation_mappings")
+    rows = catalog.get("rows")
+    if not isinstance(mappings, list) or not mappings:
+        errors.append("Missing implementation_mappings")
+        mappings = []
+    if not isinstance(rows, list) or not rows:
+        errors.append("Missing catalog rows")
+        rows = []
+    expected_candidates = {c["candidate_id"] for c in discovery["candidate_implementations"]}
+    referenced: list[str] = []
+    names: list[str] = []
+    for mapping in mappings:
+        if not isinstance(mapping, dict):
+            errors.append("Malformed implementation mapping")
+            continue
+        name = str(mapping.get("implementation_name", "")).strip()
+        ids = mapping.get("candidate_ids", [])
+        if not name:
+            errors.append("Implementation mapping missing name")
+        names.append(name)
+        if not isinstance(ids, list) or not ids:
+            errors.append(f"Mapping {name!r} has no candidate_ids")
+            continue
+        referenced.extend(ids)
+        if len(ids) > 1 and not str(mapping.get("merge_rationale", "")).strip():
+            errors.append(f"Mapping {name!r} merges candidates without justification")
+    if len(names) != len(set(names)):
+        errors.append("Duplicate final implementation mappings")
+    if len(referenced) != len(set(referenced)):
+        errors.append("Candidate mapped more than once")
+    missing = sorted(expected_candidates - set(referenced))
+    extra = sorted(set(referenced) - expected_candidates)
+    if missing:
+        errors.append(f"Unmapped candidate implementations: {missing}")
+    if extra:
+        errors.append(f"Unexpected candidate IDs in catalog: {extra}")
+    step_numbers: dict[str, list[int]] = defaultdict(list)
+    for idx, row in enumerate(rows, 1):
+        if not isinstance(row, dict):
+            errors.append(f"Row {idx} must be an object with the nine catalog field names")
+            continue
+        fields = [str(row.get(col, "")).strip() for col in OUTPUT_COLUMNS]
+        problem = row_validation_error(fields)
+        if problem:
+            errors.append(f"Row {idx} {problem}")
+            continue
+        if fields[0] != tid:
+            errors.append(f"Row {idx} has wrong technique ID")
+        if fields[2] != (stix_id or "--"):
+            errors.append(f"Row {idx} has wrong STIX ID")
+        name = fields[3]
+        if name not in names:
+            errors.append(f"Row {idx} uses untracked implementation {name!r}")
+        step_numbers[name].append(int(fields[4]))
+    for name in names:
+        steps = step_numbers.get(name, [])
+        if not steps:
+            errors.append(f"No output rows for implementation {name!r}")
+        elif steps != list(range(1, len(steps) + 1)):
+            errors.append(f"Step numbering is not consecutive from 1 for {name!r}: {steps}")
+    return errors
+
+
+def _load_prompt(path: Path, label: str) -> str:
+    if not path.is_file():
+        raise FileNotFoundError(f"Required {label} missing: {path}")
+    prompt = path.read_text(encoding="utf-8").strip()
+    if not prompt:
+        raise ValueError(f"Empty {label}: {path}")
+    return prompt
+
+
+def _user_message(template: str, payload: dict, placeholder: str) -> str:
+    """Always provide JSON input, even if an operator removes the placeholder."""
+    serialized = json.dumps(payload, ensure_ascii=False, indent=2)
+    if placeholder in template:
+        return template.replace(placeholder, serialized)
+    return template.rstrip() + "\n\nREQUIRED INPUT DATA (JSON):\n" + serialized
+
+
+def _request_json(api_key, model, system_prompt, user_prompt, verify, base_url,
+                  validator, retries=1):
+    response = call_llm(api_key, model, system_prompt, user_prompt, verify, base_url)
+    for attempt in range(retries + 1):
+        try:
+            result = parse_llm_json(response)
+            problems = validator(result)
+            if not problems:
+                return result, response
+        except ValueError as exc:
+            problems = [str(exc)]
+        if attempt >= retries:
+            raise ValueError("LLM output failed validation: " + "; ".join(problems[:12]))
+        repair_message = (
+            user_prompt + "\n\nYour previous response was invalid. Correct it and output the COMPLETE JSON "
+            "with all original source IDs and evidence represented. Errors:\n"
+            + "\n".join(f"- {x}" for x in problems)
+            + "\n\nPREVIOUS RESPONSE:\n" + response
         )
-        parsed_url.port  # Validate an explicitly supplied port.
+        response = call_llm(api_key, model, system_prompt, repair_message, verify, base_url)
+    raise AssertionError("Unreachable")
+
+
+def _write_json(path: Path, obj: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def analyze_record(record: dict, *, api_key, model, verify, base_url, prompts: dict,
+                   audit_dir: Path, allow_unresolved=False, retries=1) -> tuple[list[dict], dict]:
+    """Two independent LLM passes per technique record, with validation at each gate."""
+    tid = record["technique_id"]
+    inventory = source_inventory(record)
+    payload = {"technique_record": record, "source_inventory": inventory}
+    discovery_user = _user_message(prompts["discovery_user"], payload, "<SOURCE DATA HERE>")
+    discovery, _ = _request_json(
+        api_key, model, prompts["discovery_system"], discovery_user, verify, base_url,
+        lambda doc: validate_source_coverage(doc, inventory, tid, allow_unresolved)["errors"],
+        retries=retries,
+    )
+    discovery_path = audit_dir / f"{tid}.discovery.json"
+    _write_json(discovery_path, discovery)
+    coverage = validate_source_coverage(discovery, inventory, tid, allow_unresolved)
+    _write_json(audit_dir / f"{tid}.source_coverage.json", coverage)
+    stage2_payload = {
+        "technique_record": {
+            "technique_id": tid, "name": record.get("name", ""),
+            "stix_id": record.get("stix_id", "")
+        },
+        "source_inventory": inventory,
+        "validated_discovery": discovery,
+    }
+    catalog_user = _user_message(prompts["catalog_user"], stage2_payload, "<DISCOVERY DATA HERE>")
+    catalog, _ = _request_json(
+        api_key, model, prompts["catalog_system"], catalog_user, verify, base_url,
+        lambda doc: validate_final_catalog(doc, discovery, tid, record.get("stix_id", "")),
+        retries=retries,
+    )
+    _write_json(audit_dir / f"{tid}.catalog.json", catalog)
+    return catalog["rows"], coverage
+
+
+def _get_ca_verify(ca_bundle: str | None, config: dict, project_dir: Path):
+    ca_path = ca_bundle if ca_bundle is not None else (config.get("LLM_CA_BUNDLE") or "")
+    if not ca_path:
+        return True
+    bundle_path = Path(ca_path).expanduser()
+    if not ca_bundle and not bundle_path.is_absolute():
+        bundle_path = project_dir / bundle_path
+    if not bundle_path.is_file():
+        raise ValueError(f"CA bundle does not exist: {bundle_path}")
+    return ssl.create_default_context(cafile=str(bundle_path))
+
+
+def main() -> int:
+    project_dir = Path(__file__).resolve().parent
+    ap = argparse.ArgumentParser(description="Two-pass, source-audited ATT&CK Implementation Catalog generator")
+    ap.add_argument("techniques", nargs="+", help="Technique IDs or ALL for all matching JSONL files")
+    ap.add_argument("--base-url", default=None)
+    ap.add_argument("--model", default=None)
+    ap.add_argument("--out", default="attack-analysis.xlsx", help="Combined output path")
+    ap.add_argument("--ca-bundle", default=None)
+    ap.add_argument("--debug", action="store_true")
+    ap.add_argument("--write-by-technique", type=parse_bool, default=True)
+    ap.add_argument("--combined-output", type=parse_bool, default=False)
+    ap.add_argument("--write-csv", action="store_true", help="Optionally export catalog CSV next to XLSX")
+    ap.add_argument("--allow-unresolved", action="store_true", help="Allow explicitly unresolved source examples (reported in audit)")
+    ap.add_argument("--retries", type=int, default=1, help="Validation repair attempts per stage (default 1)")
+    ap.add_argument("--audit-dir", default="catalog-audits", help="Directory for discovery and coverage JSON")
+    ap.add_argument("--discovery-system-prompt", default=str(project_dir / "discovery-system-prompt.txt"))
+    ap.add_argument("--discovery-user-prompt", default=str(project_dir / "discovery-analysis-prompt.txt"))
+    ap.add_argument("--catalog-system-prompt", default=str(project_dir / "system-prompt.txt"))
+    ap.add_argument("--catalog-user-prompt", default=str(project_dir / "analysis-prompt.txt"))
+    args = ap.parse_args()
+    if args.retries < 0 or args.retries > 3:
+        ap.error("--retries must be between 0 and 3")
+
+    env_path = project_dir / ".env"
+    if not env_path.is_file():
+        ap.error(f"Missing {env_path}; copy .env-sample to .env")
+    config = dotenv_values(env_path, interpolate=False)
+    api_key = (config.get("LLM_API_KEY") or "").strip()
+    base_url = (args.base_url or config.get("LLM_BASE_URL") or "").strip()
+    model = (args.model or config.get("LLM_MODEL") or DEFAULT_MODEL).strip()
+    if not api_key:
+        ap.error("LLM_API_KEY not configured")
+    try:
+        parsed_url = urlsplit(base_url)
+        valid_url = parsed_url.scheme in ("http", "https") and bool(parsed_url.hostname) and parsed_url.username is None and parsed_url.password is None and not parsed_url.query and not parsed_url.fragment
+        parsed_url.port
     except ValueError:
         valid_url = False
     if not valid_url:
-        ap.error("Set LLM_BASE_URL in .env or pass --base-url with an HTTP(S) API base URL")
-    args.model = args.model.strip()
-    if not args.model:
-        ap.error("--model must be a nonempty model identifier")
-    
-    # Start script timer for debugging
-    if args.debug:
-        import time
-        start_time = time.perf_counter()
-        
-    # If ALL is requested, use every technique JSONL file in the current directory.
+        ap.error("LLM_BASE_URL must be a valid HTTP(S) URL without credentials")
+    try:
+        verify = _get_ca_verify(args.ca_bundle, config, project_dir)
+        prompts = {
+            "discovery_system": _load_prompt(Path(args.discovery_system_prompt), "discovery system prompt"),
+            "discovery_user": _load_prompt(Path(args.discovery_user_prompt), "discovery user prompt"),
+            "catalog_system": _load_prompt(Path(args.catalog_system_prompt), "catalog system prompt"),
+            "catalog_user": _load_prompt(Path(args.catalog_user_prompt), "catalog user prompt"),
+        }
+    except (OSError, ValueError) as exc:
+        ap.error(str(exc))
     if any(t.upper() == "ALL" for t in args.techniques):
-        tids = [
-            f.stem.upper()
-            for f in Path(".").glob("*.jsonl")
-            if re.fullmatch(r"T\d{4}(?:\.\d{3})?", f.stem.upper())
-        ]
+        tids = sorted({p.stem.upper() for p in Path.cwd().glob("T*.jsonl") if re.fullmatch(r"T\d{4}(?:\.\d{3})?", p.stem.upper())})
     else:
-        tids = [t.strip().upper() for t in args.techniques]
-        
-    api_key = (config.get("LLM_API_KEY") or "").strip()
-    if not api_key:
-        ap.error("Set LLM_API_KEY in .env")
-
-    # Resolve the CA bundle for TLS verification.
-    if args.debug:
-        print(f"[Debug] Techniques: {', '.join(tids)}", file=sys.stderr)
-    llm_ca = (config.get("LLM_CA_BUNDLE") or "").strip()
-    ca_path = args.ca_bundle if args.ca_bundle is not None else llm_ca
-    verify: ssl.SSLContext | bool = True
-    if ca_path:
-        bundle_path = Path(ca_path).expanduser()
-        if not args.ca_bundle and llm_ca and not bundle_path.is_absolute():
-            bundle_path = project_dir / bundle_path
-        if not bundle_path.is_file():
-            ap.error("Configured CA bundle does not exist or is not a file")
+        tids = list(dict.fromkeys(t.upper().strip() for t in args.techniques))
+    errors = []
+    for request_tid in tids:
+        audit_dir = Path(args.audit_dir) / request_tid
         try:
-            verify = ssl.create_default_context(cafile=str(bundle_path))
-        except (OSError, ValueError):
-            ap.error("Cannot load CA bundle; provide a readable PEM certificate bundle")
-    if args.debug:
-        v_desc = str(bundle_path) if ca_path else "default HTTPS verification"
-        print(f"[Debug] Using CA verify: {v_desc}", file=sys.stderr)
-
-    # Load the user prompt.
-    default_user_prompt = "Analyze the following techniques:"
-    user_path = Path("analysis-prompt.txt")
-    if user_path.exists():
-        usertxt = user_path.read_text(encoding="utf-8", errors="ignore").strip()
-        user_prompt_template = usertxt if usertxt else default_user_prompt
-    else:
-        user_prompt_template = default_user_prompt
-    if args.debug:
-        usrc = str(user_path) if user_path.exists() else "<default>"
-        print(f"[Debug] Loaded user prompt from: {usrc}", file=sys.stderr)
-    
-    # Load the system prompt.
-    default_system_prompt = "You are a helpful cybersecurity assistant."
-    spath = Path("system-prompt.txt")
-    if spath.exists():
-        sptxt = spath.read_text(encoding="utf-8", errors="ignore").strip()
-        system_prompt = sptxt if sptxt else default_system_prompt
-    else:
-        system_prompt = default_system_prompt
-    if args.debug:
-        ssrc = str(spath) if spath.exists() else "<default>"
-        print(f"[Debug] Loaded system prompt from: {ssrc}", file=sys.stderr)
-
-    # Write one Excel workbook per requested technique (including its subtechniques)
-    error_records: list[dict[str, str]] = []
-    
-    for tid in tids:
-        try:
-            if args.debug:
-                print(f"[Debug] Requesting analysis for {tid}", file=sys.stderr)
-            user_prompt = construct_user_content(user_prompt_template, tid)
-            expected_technique_ids = input_technique_ids(tid)
-            response = call_llm(api_key, args.model, system_prompt, user_prompt, verify, args.base_url)
-            if args.debug:
-                print("LLM Response Received")
-                with open(f"{tid}_debug_response.txt", "w") as f:
-                    f.write(response)
-            df = parse_llm_table(response, expected_technique_ids)
-            for repair in df.attrs.get("repairs", []):
-                print(f"[Repair] tid={tid}: {repair}", file=sys.stderr)
-            
+            records = load_input_records(Path(f"{request_tid}.jsonl"))
+            rows, audits = [], []
+            for record in records:
+                if args.debug:
+                    print(f"[Discovery+Catalog] {record['technique_id']}", file=sys.stderr)
+                record_rows, audit = analyze_record(
+                    record, api_key=api_key, model=model, verify=verify, base_url=base_url,
+                    prompts=prompts, audit_dir=audit_dir,
+                    allow_unresolved=args.allow_unresolved, retries=args.retries
+                )
+                rows.extend(record_rows)
+                audits.append(audit)
+            df = pd.DataFrame(rows, columns=OUTPUT_COLUMNS)
+            validate_workbook_for_merge(df, Path(f"{request_tid}.xlsx"))
+            audit_summary = {
+                "technique_id": request_tid,
+                "status": "verified", "techniques": audits,
+                "total_sources": sum(a["total_sources"] for a in audits),
+                "total_candidates": sum(a["candidate_count"] for a in audits),
+                "total_implementations": len(df[["ATT&CK Technique ID", "Technique Implementation"]].drop_duplicates()),
+                "unresolved_sources": [s for a in audits for s in a["unresolved_source_ids"]],
+            }
+            _write_json(Path(f"{request_tid}.source_coverage.json"), audit_summary)
             if args.write_by_technique:
-                # Output filename is the technique ID (e.g., T1053.xlsx)
-                out_path = Path(f"{tid}.xlsx")
-                df.to_excel(out_path, index=False)
-                print(f"Wrote {out_path}")
-            
-        except Exception as e:
-            print(f"[Error] tid={tid}: {e}")
-            error_records.append(
-                {
-                    "technique_id": tid,
-                    "reason": str(e),
-                }
-            )
-            continue
-        
-    
-    # Write the combined results to Excel
+                df.to_excel(f"{request_tid}.xlsx", index=False)
+                print(f"Wrote {request_tid}.xlsx ({audit_summary['total_implementations']} implementations)")
+            if args.write_csv:
+                df.to_csv(f"{request_tid}.csv", index=False)
+        except Exception as exc:
+            print(f"[Error] {request_tid}: {exc}", file=sys.stderr)
+            _write_json(Path(f"{request_tid}.source_coverage.json"), {
+                "technique_id": request_tid, "status": "failed", "error": str(exc)
+            })
+            errors.append({"technique_id": request_tid, "reason": str(exc)})
     if args.combined_output:
         try:
-            merge_excel(args.out)
-        except Exception as e:
-            print(f"[Error] combined workbook: {e}", file=sys.stderr)
-            error_records.append({"technique_id": "", "reason": f"combined workbook: {e}"})
-    
-    if error_records:
-        write_error_report(error_records)
-        print(f"Wrote TID_failed.txt, error.txt, and error_report.json with {len(error_records)} error(s)")
-        
-    # End script timer
-    if args.debug:
-        end_time = time.perf_counter()
-        print(f"Runtime: {end_time - start_time:.4f} seconds")
-    return 1 if error_records else 0
+            merge_excel(args.out, require_coverage_audits=True)
+        except Exception as exc:
+            errors.append({"technique_id": "", "reason": f"combined workbook: {exc}"})
+    if errors:
+        write_error_report(errors)
+        return 1
+    return 0
+
 
 if __name__ == "__main__":
     sys.exit(main())

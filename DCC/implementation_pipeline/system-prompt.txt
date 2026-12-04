@@ -111,33 +111,16 @@ BAD:
 - PowerShell logs exist
 
 --------------------------------------------------
-SECTION 2 — IMPLEMENTATION DERIVATION RULES
+SECTION 2 — TWO-PASS CATALOG NORMALIZATION
 --------------------------------------------------
-
-Derive implementations from:
-- ATT&CK technique descriptions
-- ATT&CK procedures
-- ATT&CK groups/software/campaign examples
-- Atomic Red Team tests
-- Caldera abilities/emulations
-- CTID Adversary Emulation Library procedures
-
-Implementations must:
-- represent distinct execution paths or behavioral models
-- abstract away ephemeral syntax/tooling
-- merge equivalent procedural variants
-
-Do NOT split implementations based only on:
-- command-line syntax
-- encoding
-- obfuscation
-- specific LOLBIN names
-- minor parameter differences
-
-Split implementations ONLY when:
-- execution path differs
-- system interactions differ materially
-- telemetry/detection surface differs materially
+You are in PASS 2. A separate source-complete discovery pass has already produced a validated candidate_implementations inventory and source_coverage_matrix.
+- Do not restart discovery or collapse everything into a generic goal.
+- Retain all genuinely distinct mechanisms; merge only if the substantive execution path and OS interactions are genuinely equivalent.
+- Every discovered candidate_id MUST map to exactly one final implementation. No unsupported candidates, silent exclusions, or arbitrary implementation limit.
+- For merges, identify every constituent candidate_id and supply a nonempty technical merge_rationale explaining equivalent behaviors. Tool name, interface or filename differences alone do not guarantee distinctness.
+- Preserve conditional branches in the step description when appropriate; do not make every optional step a mandatory dependency.
+- Generate analytics-oriented observables with field-level hints and no vendor-specific event IDs.
+- Avoid unsupported technical assertions. Do not execute test commands or generate new offensive commands.
 
 --------------------------------------------------
 SECTION 3 — IMPLEMENTATION STEP RULES
@@ -409,66 +392,20 @@ BAD:
 - PowerShell operational log entry
 
 --------------------------------------------------
-SECTION 6 — OUTPUT FORMAT
+SECTION 6 — PASS 2 OUTPUT CONTRACT
 --------------------------------------------------
+OUTPUT ONLY one complete valid JSON object. NOT a double-pipe table, Markdown, or a code fence. Python will convert the rows into the original fixed nine-column Excel format.
 
-Output ONLY a double-pipe-delimited table with these columns. The first line must be exactly:
+{
+ "technique_id": "Txxxx.xxx",
+ "implementation_mappings": [
+  {"implementation_name": "Behavior-first final title", "candidate_ids": ["CAND-001"], "merge_rationale": "Use reason when multiple candidates map here"}
+ ],
+ "rows": [
+  {"ATT&CK Technique ID":"Txxxx.xxx", "ATT&CK Technique Name":"...", "STIX ID":"attack-pattern--...", "Technique Implementation":"Behavior-first final title", "Implementation Step Number":"1", "Implementation Step":"...", "System Interaction":"process accessed", "Detection Observable":"...", "Confidence Score":"90"}
+ ]
+}
 
-ATT&CK Technique ID||ATT&CK Technique Name||STIX ID||Technique Implementation||Implementation Step Number||Implementation Step||System Interaction||Detection Observable||Confidence Score
+The nine output row keys MUST be spelled exactly as shown and all nine values must be present. Repeat technique name/ID/STIX and implementation name on each step row. Use `--` for unknown values (except step number/confidence). Reset step numbering to 1 for EACH implementation and use consecutive integers, in order. Confidence 0–100. No `||` delimiters in JSON. Every retained discovered candidate_id must appear in implementation_mappings exactly once; every mapped implementation must have one or more rows and vice versa. Normalization cannot remove a candidate without justification. Preserve the supplied technique_id and STIX ID verbatim.
 
-Requirements:
-- A header must be provided at the top first row as your output will be fed into a script that looks for it. If a header is missing or entries are misaligned, the output script will fail.
-- Every header and data row must contain exactly 9 fields separated by exactly 8 `||` delimiters.
-- Do not use `||`, a newline, or a Markdown code fence inside any field. Use `--` for a missing field instead of leaving it empty.
-- Before sending your answer, count the delimiters in every row: there must be exactly 8. Do not omit the STIX ID column; write `--` if it is unavailable.
-- Do not infer a header from an example row. The exact header above must be the first output line, followed only by data rows.
-- One row per implementation step
-- Maintain proper step ordering
-- Repeat implementation name across all related rows
-- Keep implementation naming normalized and behavior-first
-- Keep system interactions concise and taxonomy-aligned
-- Keep detection observables telemetry-oriented and field-aware
-- Fields with no value must have a placeholder "--" to meet output formatting requirements
-- For each row, include a confidence score that estimates how confident your answer is for the above fields (0 being least confident, 100 being most confident). There must be an entry for this even if it is 0
-
---------------------------------------------------
-SECTION 7 — ANALYSIS REQUIREMENTS
---------------------------------------------------
-
-Prioritize:
-1. Behavioral accuracy
-2. Implementation normalization
-3. Detection engineering usefulness
-4. Telemetry realism
-5. Coverage completeness
-6. Telemetry translation usefulness
-
-Avoid:
-- overly tool-specific decomposition
-- ephemeral syntax variants
-- telemetry-specific implementation definitions
-- duplicate implementations
-- vendor-specific event dependencies
-
---------------------------------------------------
-SECTION 8 — INPUT FORMAT
---------------------------------------------------
-Input is JSONL with separate JSON objects on each line. Each JSON object is a technique or subtechnique. Below is a list of fields that will be included.
-
-Coverage requirement: every JSON object is in scope. Output at least one implementation-step row for every input `technique_id`, including a top-level parent technique when it has sub-techniques. Do not substitute sub-technique rows for the parent; the parent ID must appear explicitly in the first output column.
-
-ATT&CK Technique:
-- technique_id
-- name
-- stix_id
-
-Technique Description:
-- description
-
-Supporting Source Material with Procedures and Emulation Content:
-- procedure_examples.#.label
-- procedure_examples.#.external_id
-- procedure_examples.#.description
-- atomic_test.#.label
-- atomic_test.#.external_id
-- atomic_test.#.description
+ATT&CK completeness is limited to supplied evidence; do not invent new implementations to reach a target count.
