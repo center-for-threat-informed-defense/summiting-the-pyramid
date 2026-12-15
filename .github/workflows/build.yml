@@ -113,6 +113,10 @@ jobs:
       uses: actions/upload-pages-artifact@v3
       with:
         path: ./docs
+    # Pages can miss a newly uploaded artifact during its first lookup.
+    # https://github.com/actions/deploy-pages/issues/451
+    - name: Wait for the Pages artifact to become visible
+      run: sleep 60
     - name: Deploy to GitHub Pages
       id: deployment
       uses: actions/deploy-pages@v4
