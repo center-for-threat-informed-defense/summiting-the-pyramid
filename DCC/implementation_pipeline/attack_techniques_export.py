@@ -6,7 +6,6 @@ import sys
 import json
 import requests
 from pathlib import Path
-from langchain_text_splitters import MarkdownHeaderTextSplitter
 from typing import Dict, List, Optional, Tuple, Iterable, Any
 
 
@@ -137,6 +136,10 @@ def extract_technique_json(
             "label": label,
             "external_id": src_ext,
             "description": rel_desc,
+            "relationship_stix_id": rel.get("id", ""),
+            "source_stix_id": src_id,
+            "source_type": src_type,
+            "source_url": next((r.get("url", "") for r in (rel.get("external_references") or []) if r.get("url")), ""),
         })
 
     procedures = sorted(procedures, key=lambda x: x.get("label", ""))
@@ -378,82 +381,93 @@ def collect_technique_files(bases: Iterable[Path], tid: str) -> List[Path]:
     return list(unique.values())
 
 
-def markdown_extractor(md_path: str):
-    """Extract Atomic Red Team tests from Markdown text.
-    Required fields: label, external_id, and description.
+ATOMIC_HEADER = re.compile(r"^#{2,3}\s+Atomic Test\s*#(\d+)\s*[:\-]\s*(.*?)\s*$", re.I | re.M)
+ATOMIC_SECTION = re.compile(r"^#{3,6}\s+(Attack Commands|Cleanup Commands|Dependencies|Input Arguments)\b[^\n]*$", re.I | re.M)
+
+
+def markdown_extractor(md_path: str, tid: str | None = None) -> List[dict]:
+    """Parse complete Atomic tests, retaining source material for *analysis only*.
+
+    Never execute any commands found in a source document. Retain each original
+    test block as lossless raw Markdown so extraction cannot silently discard
+    nested headings or technical details used to distinguish mechanisms.
     """
     markdown_text = Path(md_path).read_text(encoding="utf-8")
-    
-    # Define which headers to track and split on
-    headers_to_split_on = [
-        ("#", "1"),
-        ("##", "2"),
-        ("### Atomic Test", "3"),
-        ("####", "4"),
-    ]
-    atomic_tests = []
-    splitter = MarkdownHeaderTextSplitter(headers_to_split_on=headers_to_split_on)
-    chunks = splitter.split_text(markdown_text)
-    for chunk in chunks:
-        if "3" in chunk.metadata and "4" not in chunk.metadata:
-            header = chunk.metadata.get("3")
-            match = re.search(r"#\d+:\s*(.*)", header)
-            if match:
-                header_name = match.group(1)
-                
-            description_match = re.search(
-                r"^(.*?)\n\s*\*\*Supported Platforms:\*\*",
-                chunk.page_content,
-                re.DOTALL
-            )
-            if description_match:
-                description = description_match.group(1).strip()
+    headers = list(ATOMIC_HEADER.finditer(markdown_text))
+    tests: List[dict] = []
+    for index, match in enumerate(headers):
+        # Stop at the next Atomic Test or EOF, whichever comes first.
+        body_end = headers[index + 1].start() if index + 1 < len(headers) else len(markdown_text)
+        body = markdown_text[match.end():body_end].strip()
+        guid_match = re.search(r"\*\*auto_generated_guid:\*\*\s*`?([0-9a-fA-F-]{36})`?", body, re.I)
+        platform_match = re.search(r"\*\*Supported Platforms:\*\*\s*([^\n]+)", body, re.I)
+        section_markers = list(ATOMIC_SECTION.finditer(body))
+        sections: dict[str, list[str]] = {
+            "attack_commands": [], "cleanup_commands": [], "dependencies": [], "input_arguments": []
+        }
+        for section_index, section_match in enumerate(section_markers):
+            content_end = section_markers[section_index + 1].start() if section_index + 1 < len(section_markers) else len(body)
+            section_name = re.match(r"(?i)(Attack Commands|Cleanup Commands|Dependencies|Input Arguments)", section_match.group(1)).group(1).lower().replace(" ", "_")
+            sections[section_name].append(body[section_match.start():content_end].strip())
+        description_end = min([m.start() for m in section_markers] + [len(body)])
+        description = body[:description_end]
+        description = re.split(r"\*\*Supported Platforms:\*\*", description, maxsplit=1, flags=re.I)[0].strip()
+        test_number = int(match.group(1))
+        test_guid = guid_match.group(1) if guid_match else ""
+        tests.append({
+            "label": match.group(2).strip(),
+            "external_id": test_guid,
+            "atomic_test_number": test_number,
+            "source_id": f"{tid or 'UNKNOWN'}:atomic:{test_guid or test_number}",
+            "description": description,
+            "supported_platforms": platform_match.group(1).strip() if platform_match else "",
+            "attack_commands": "\n\n".join(sections["attack_commands"]),
+            "cleanup_commands": "\n\n".join(sections["cleanup_commands"]),
+            "dependencies": "\n\n".join(sections["dependencies"]),
+            "input_arguments": "\n\n".join(sections["input_arguments"]),
+            "raw_markdown": match.group(0) + "\n" + body,
+            "source_url": ATOMIC_RED_URL_TMPL.format(tid=tid) if tid else "",
+        })
+    if "Atomic Test" in markdown_text and not tests:
+        raise ValueError(f"Found Atomic Test text but parsed zero tests from {md_path}")
+    if len({t["atomic_test_number"] for t in tests}) != len(tests):
+        raise ValueError(f"Duplicate Atomic Test numbers in {md_path}")
+    return tests
 
-            platform_match = re.search(
-                r"\*\*Supported Platforms:\*\*\s*(.+)",
-                chunk.page_content
-            )
-            if platform_match:
-                supported_platform = platform_match.group(1).strip()
 
-            guid_match = re.search(
-                r"\*\*auto_generated_guid:\*\*\s*`([^`]+)`",
-                chunk.page_content
-            )
-            if guid_match:
-                external_id = guid_match.group(1).strip()
-            
-            atomic_tests.append({
-                "label": header_name,
-                "external_id": external_id,
-                "description": description
-            })
-    return atomic_tests
+def fetch_atomic_material(tid: str, out_dir: Path, allow_fetch_errors: bool = False) -> tuple[list[dict], dict]:
+    """Fetch once, preserve raw source and parsed tests; never silently hide failures."""
+    url = ATOMIC_RED_URL_TMPL.format(tid=tid)
+    metadata = {"url": url, "status": "unknown", "error": ""}
+    try:
+        response = requests.get(url, timeout=30)
+        if response.status_code == 404:
+            metadata["status"] = "not_found"
+            return [], metadata
+        response.raise_for_status()
+        if not response.text.strip():
+            raise ValueError("Atomic source returned an empty document")
+        md_path = out_dir / "atomic-red-tests.md"
+        md_path.write_text(response.text, encoding="utf-8")
+        tests = markdown_extractor(str(md_path), tid)
+        metadata["status"] = "ok"
+        metadata["test_count"] = len(tests)
+        write_json(out_dir, {"technique_id": tid, "url": url, "found": True, "raw_markdown": response.text}, filename="atomic-red-tests.json")
+        return tests, metadata
+    except (requests.RequestException, ValueError, OSError) as exc:
+        metadata.update(status="fetch_error", error=str(exc))
+        if not allow_fetch_errors:
+            raise RuntimeError(f"Failed to retrieve/parse Atomic source for {tid}: {exc}") from exc
+        return [], metadata
 
-def load_atomic_into_json(atomic_tests, tech_path):
-    """Given a list of atomic tests and the path to technique.json, load them into technique.json
-    
-    Format of atomic tests in each entry:
-    {
-        label: str,
-        external_id: str,
-        description: str
-    }
-    """
-    
-    # Open the json
-    with open(tech_path, "r", encoding="utf-8") as f:
-        technique_json = json.load(f)
 
-    # Modify the json
-        technique_json["atomic_tests"] = atomic_tests
+def load_atomic_into_json(atomic_tests: list[dict], tech_path: Path) -> None:
+    """Backward-compatible updater for older callers."""
+    with Path(tech_path).open("r", encoding="utf-8") as stream:
+        technique_json = json.load(stream)
+    technique_json["atomic_tests"] = atomic_tests
+    write_json(Path(tech_path).parent, technique_json, filename=Path(tech_path).name)
 
-    # Save the json
-    with open(tech_path, "w", encoding="utf-8") as f:
-        print("Writing atomic tests into technique.json")
-        json.dump(technique_json, f, indent=2)
-        
-    return 1
 
 def main():
     ap = argparse.ArgumentParser(description="Export ATT&CK techniques and subtechniques to directories with markdown and Atomic Red Team tests.")
@@ -461,6 +475,8 @@ def main():
     ap.add_argument("--jsonl", type=parse_bool, default=True, metavar="{True,False}", help="Create JSONL files with technique data (case-insensitive; default: True)")
     ap.add_argument("--url", default=ATTACK_JSON_URL, help="Source ATT&CK STIX JSON URL")
     ap.add_argument("--out", default="attack-techniques", help="Output directory")
+    ap.add_argument("--nested-jsonl", action="store_true", help="Write nested JSONL instead of the legacy flattened JSONL")
+    ap.add_argument("--allow-atomic-fetch-errors", action="store_true", help="Continue on network/parse errors, preserving an explicit fetch_error status")
     args = ap.parse_args()
 
     bundle = load_attack_json(args.url)
@@ -506,7 +522,7 @@ def main():
         else:
             requested.append(t)
 
-    processed: set = set()
+    processed_paths: dict[str, Path] = {}
 
     for tid in requested:
         tech = attack_patterns_by_tid.get(tid)
@@ -536,11 +552,12 @@ def main():
                     seen_ids.add(id(o))
             to_process.extend(subs)
 
+        generated_paths: List[Path] = []
         for obj in to_process:
             obj_tid = get_external_id(obj) or obj.get("id")
-            if obj_tid in processed:
+            if obj_tid in processed_paths:
+                generated_paths.append(processed_paths[obj_tid])
                 continue
-            processed.add(obj_tid)
             out_dir = ensure_dir_for_tech(obj, out_base)
             # Build subtechnique list (id, name) for top-level technique only
             sub_list: Optional[List[Tuple[str, str]]] = None
@@ -556,62 +573,39 @@ def main():
                             sub_list.append((st_id, st_name))
             md, _procedures = extract_technique_markdown(obj, by_id, uses_by_target, sub_list)
             write_markdown(out_dir, md)
-            # Also output JSON for each technique and sub-technique
+            # Atomic evidence is attached before writing technique.json / JSONL.
             try:
+                atomic_tests, atomic_status = fetch_atomic_material(
+                    obj_tid, out_dir, allow_fetch_errors=args.allow_atomic_fetch_errors
+                )
                 data = extract_technique_json(obj, by_id, uses_by_target, sub_list)
-                write_json(out_dir, data, filename="technique.json")
-                # Also emit subtechniques.json for top-level techniques when available
+                data["atomic_tests"] = atomic_tests
+                data["atomic_source"] = atomic_status
+                technique_path = write_json(out_dir, data, filename="technique.json")
+                generated_paths.append(technique_path)
+                processed_paths[obj_tid] = technique_path
                 if sub_list is not None:
-                    subs_json = collect_subtechniques_json(sub_list)
-                    write_json(out_dir, {"subtechniques": subs_json}, filename="subtechniques.json")
-            except Exception as e:
-                print(f"Failed to write JSON for {obj_tid}: {e}", file=sys.stderr)
-            tid_for_atomic = get_external_id(obj)
-            if tid_for_atomic:
-                fetch_atomic_red_tests(tid_for_atomic, out_dir)
-                fetch_atomic_red_tests_json(tid_for_atomic, out_dir)
-                # Import atomic tests to technique.json only if atomic tests are available
-                if (out_dir / "atomic-red-tests.md").exists():
-                    atomic_tests = markdown_extractor(out_dir / "atomic-red-tests.md")
-                    load_atomic_into_json(atomic_tests, out_dir / "technique.json")
-                print(f"Wrote {out_dir}")
+                    write_json(out_dir, {"subtechniques": collect_subtechniques_json(sub_list)}, filename="subtechniques.json")
+                print(f"Wrote {out_dir}: {len(data['procedure_examples'])} procedures, {len(atomic_tests)} atomics")
+            except Exception as exc:
+                print(f"[Error] Failed exporting {obj_tid}: {exc}", file=sys.stderr)
+                return 1
 
-        # Create JSONL by default for each tid
+        # Use only this run's generated files (never stale directories).
         if args.jsonl:
-            bases = find_bases()
-            if not bases:
-                print(
-                    "No base directory found. Looked for 'attack-techniques' variants.",
-                    file=sys.stderr,
-                )
+            if not generated_paths:
+                print(f"No records available for {tid}", file=sys.stderr)
                 return 1
-
-            tech_files = collect_technique_files(bases,tid)
-            if not tech_files:
-                print(
-                    f"No technique.json files found under: {', '.join(str(b) for b in bases)}",
-                    file=sys.stderr,
-                )
-                return 1
-            print(len(tech_files))
-
             out_path = Path.cwd() / f"{tid}.jsonl"
-            written = 0
-            with out_path.open("w", encoding="utf-8") as out_f:
-                for path in tech_files:
-                    try:
-                        with path.open("r", encoding="utf-8") as f:
-                            data = json.load(f)
-                        flat = flatten_json(data)
-                        json.dump(flat, out_f, ensure_ascii=False)
-                        out_f.write("\n")
-                        written += 1
-                    except Exception as e:
-                        print(f"Skipping {path} due to error: {e}", file=sys.stderr)
-
-            print(f"Wrote {written} records to {out_path}")
+            with out_path.open("w", encoding="utf-8") as output_stream:
+                for path in generated_paths:
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                    output = data if args.nested_jsonl else flatten_json(data)
+                    json.dump(output, output_stream, ensure_ascii=False)
+                    output_stream.write("\n")
+            print(f"Wrote {len(generated_paths)} records to {out_path}")
         else:
             print(f"No JSONL Generated for {tid}")
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

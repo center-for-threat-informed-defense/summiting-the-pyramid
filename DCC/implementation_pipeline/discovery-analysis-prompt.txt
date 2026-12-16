@@ -1,0 +1,3 @@
+Perform exhaustive source-grounded implementation discovery for the supplied ATT&CK technique. Account for EVERY source_inventory entry; do not prematurely merge mechanisms. Preserve all source IDs verbatim. Your output MUST match the discovery system prompt's JSON structure. No standalone execution commands or new source material.
+
+<SOURCE DATA HERE>
